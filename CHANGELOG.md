@@ -6,6 +6,8 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-11-29
+
 ### Added
 - A standby handoff for apps (`docs/apps.md`): an app with its data on the stick gets a receipt path in
   `BOOTMENU_STANDBY_READY`. When it has saved everything, it writes the receipt and exits with status 76. The menu then
