@@ -42,6 +42,24 @@ int main(int argc, char **argv) {
 C
 printf 'int main(void) { return 3; }\n' > "$work/crashy.c"
 
+# The standby handoff (docs/apps.md): writes the receipt it was given (unless asked not to), then exits with 76.
+cat > "$work/saver.c" <<'C'
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+int main(int argc, char **argv) {
+    const char *r = getenv("BOOTMENU_STANDBY_READY");
+    printf("SAVER receipt=%s\n", r && *r ? r : "-");
+    fflush(stdout);
+    if (!(argc > 1 && !strcmp(argv[1], "noreceipt")) && r && *r) {
+        FILE *f = fopen(r, "w");
+        if (!f) { printf("SAVER could not write the receipt\n"); return 1; }
+        fclose(f);
+    }
+    return 76;
+}
+C
+
 # The stand-in official application: where it runs and what /root/data holds for it.
 cat > "$work/fakefw.c" <<'C'
 #include <stdio.h>
@@ -81,6 +99,8 @@ export PATH=$B
 fail=0
 check() { if grep -q "$2" "$3"; then echo "PASS $1"; else echo "FAIL $1 (no '$2' in $3)"; fail=1; fi; }
 wait_for() { i=0; while ! grep -q "$1" "$2" 2>/dev/null && [ $i -lt ${3:-30} ]; do sleep 1; i=$((i+1)); done; }
+# wait_more PATTERN FILE N [S]: until PATTERN is in FILE more than N times
+wait_more() { i=0; while [ "$(grep -c "$1" "$2" 2>/dev/null)" -le "$3" ] && [ $i -lt ${4:-30} ]; do sleep 1; i=$((i+1)); done; }
 
 # the unit: a official app, its settings in /root/data, its screen resources in /root/gui
 mkdir -p /root/pdj /root/data /root/gui/Resource
@@ -97,6 +117,7 @@ S=/stick
 mkdir -p $S && mknod /dev/fakestick b 7 200 && mount -t tmpfs /dev/fakestick $S
 export BOOTMENU_MOUNT_MODE=global
 cp /work/apps/crashy $S/crashy
+cp /work/apps/saver $S/saver
 cp /work/apps/secret.enc $S/secret.enc
 cp /work/apps/my_fw $S/my_fw
 mkdir -p $S/my_fw-gui/Resource         # only what differs: one changed file, one new one
@@ -159,6 +180,30 @@ check "...in RAM" "my_fw: screen resources: the unit's with 2 file(s) of $S/my_f
 grep -q " /root/data \| /root/gui " /proc/mounts && { echo "FAIL a bind mount was left after the app"; fail=1; } \
   || echo "PASS the bind mounts are undone after each app"
 
+echo "--- the standby handoff, refused"
+echo "args=noreceipt" > $S/saver.ini
+sh $CTL run saver
+wait_for "runner: saver exited" $L 20
+wait_for "runner: menu exited" $L 10
+check "an app with its data on the stick is offered a receipt" "SAVER receipt=/tmp/bootmenu/power\.[^/]*/ready" $L
+check "status 76 without the receipt is no standby" "saver exited with status 76 but wrote no receipt" $L
+rm -f $S/saver.ini
+sleep 60 < $S/bootmenu.conf &                # something keeps the stick busy
+BUSY=$!
+n=$(grep -c "runner: saver exited" $L)
+sh $CTL run saver
+wait_more "runner: saver exited" $L "$n" 20
+wait_for "runner: menu (message: Could not unmount" $L 10
+kill $BUSY 2>/dev/null; wait $BUSY 2>/dev/null
+check "a busy stick refuses the standby" "standby refused: Could not unmount the boot stick. The power stays on." $L
+check "...and the menu says why" "runner: menu (message: Could not unmount the boot stick. The power stays on.)" $L
+grep -q " $S " /proc/mounts && echo "PASS the stick stays mounted" || { echo "FAIL the stick is gone"; fail=1; }
+grep -q " /root/data " /proc/mounts && { echo "FAIL /root/data is still bound"; fail=1; } \
+  || echo "PASS the app's storage was released"
+[ -f /tmp/bootmenu/standby-in-progress ] && { echo "FAIL the standby marker stays"; fail=1; } \
+  || echo "PASS the standby marker is gone"
+wait_for "runner: menu exited" $L 10
+
 echo "--- the stick is pulled while the official application runs"
 echo "args=60" > $S/my_fw.ini
 n=$(grep -c "FAKEFW" $L)
@@ -180,16 +225,37 @@ grep -q " /root/data \| /root/gui " /proc/mounts && { echo "FAIL a bind mount su
 [ "$(cat /root/data/Toraiz_SP16.dat)" = "unit settings" ] && [ "$(cat /root/gui/Resource/skin.txt)" = "unit skin" ] \
   && echo "PASS the unit's own /root/data and /root/gui are back" || { echo "FAIL the unit's files are not back"; fail=1; }
 check "the session ends" "runner: session over" $E
+# the session is released (runner.pid) only after its last lines: a stick put back before then finds it still active
+i=0; while [ -f /tmp/bootmenu/runner.pid ] && [ $i -lt 10 ]; do sleep 1; i=$((i+1)); done
+[ ! -f /tmp/bootmenu/runner.pid ] && echo "PASS the session is released after its last lines" \
+  || { echo "FAIL the session still holds runner.pid"; fail=1; }
 
 echo "--- the stick goes back in"
 mknod /dev/fakestick b 7 201 && mount -t tmpfs /dev/fakestick $S
 printf 'ssh=0\n' > $S/bootmenu.conf
+cp /work/apps/saver $S/saver
 sh /work/iso/autoexec.sh $S
 wait_for "runner: menu exited" $S/bootmenu.log 20
 check "the new log shows how the last session ended" "the end of the previous session, after its stick was removed" $S/bootmenu.log
 check "...with its lines" "watcher: pid [0-9]* ended" $S/bootmenu.log
 echo "--- log (before the pull)"; cat /work/vol/before-pull.log
 echo "--- end of that session"; cat $E 2>/dev/null; sed -n '/the end of the previous session/,/^---$/p' $S/bootmenu.log
+
+echo "--- the standby handoff, the stick released"
+R=/tmp/bootmenu/run.log
+sh $CTL run saver
+wait_for "the panel's standby returned" $R 30
+check "the receipt and status 76 start the standby" "runner: standby: the app saved and exited; releasing $S" $R
+head -c "$(cat /tmp/bootmenu/run.log.off 2>/dev/null || echo 0)" $R | grep -q "releasing $S" \
+  && echo "PASS the log reached the stick before it was unmounted" || { echo "FAIL the log was not copied before the unmount"; fail=1; }
+check "the panel is asked only once the stick is unmounted" "standby: the stick is unmounted; asking the panel for standby" $R
+check "...with the bootmenu --standby command" "panel: cannot open /dev/subucom_spi0.1" $R
+check "the power staying on is logged" "the panel's standby returned with the unit still on" $R
+grep -q " $S " /proc/mounts && { echo "FAIL the stick is still mounted"; fail=1; } || echo "PASS the stick is unmounted"
+grep -q " /root/data " /proc/mounts && { echo "FAIL /root/data is still bound"; fail=1; } || echo "PASS the app's storage was released"
+grep -q "watcher: .* stick removed" /tmp/bootmenu/end.log 2>/dev/null && { echo "FAIL the watcher took the unmount for a pull"; fail=1; } \
+  || echo "PASS the watcher leaves the standby alone"
+echo "--- the standby's RAM log"; sed -n '/run saver/,$p' $R | tail -25
 exit $fail
 TEST
 
@@ -200,6 +266,7 @@ docker run --rm --user "$(id -u):$(id -g)" -v "$here":/src:ro -v "$work":/work "
   cc -std=gnu99 -O2 -DBM_DEV_HOST -o /work/iso/bootmenu /src/src/*.c -ldl -lm
   cc -O2 -o /work/apps/hello /work/hello.c
   cc -O2 -o /work/apps/crashy /work/crashy.c
+  cc -O2 -o /work/apps/saver /work/saver.c
   cc -O2 -Wl,--disable-new-dtags -Wl,-rpath,/usr/X11R6/lib/:/home/iMX6/ltib/rootfs/usr/lib/ -o /work/apps/fakefw /work/fakefw.c'
 # 2) encrypted with the throwaway key on the host
 python3 "$here/tools/encrypt-app.py" --key "$work/test.key" "$work/apps/hello" --out "$work/apps/secret.enc" >/dev/null
