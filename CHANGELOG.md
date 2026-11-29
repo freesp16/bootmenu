@@ -6,6 +6,13 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+- A standby handoff for apps (`docs/apps.md`): an app with its data on the stick gets a receipt path in
+  `BOOTMENU_STANDBY_READY`. When it has saved everything, it writes the receipt and exits with status 76. The menu then
+  releases the app's storage, copies its log to the stick, syncs and unmounts the stick, and only then puts the unit in
+  standby. The power is never cut with the stick mounted. If anything stays busy, the unit stays on and the menu says
+  why. freesp16 0.2.1 uses it for its POWER key and AUTO STANDBY.
+
 ## [1.2.1] - 2026-11-28
 
 ### Fixed

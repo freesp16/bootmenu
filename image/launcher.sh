@@ -77,7 +77,7 @@ LOG="${USB:-/tmp}/bootmenu.log"
     cat "$STAGE/end.log"
     echo "---"
   fi
-  rm -f "$STAGE/end.log"
+  rm -f "$STAGE/end.log" "$STAGE/standby-in-progress"
   rmdir "$STAGE/restore.lock" 2>/dev/null
   # Bind mounts a runner that died could not undo (each listed once, so never unmounted twice).
   if [ -f "$STAGE/mounts" ]; then
@@ -151,13 +151,18 @@ flush_log() {
 }
 
 # Copy the log to the stick every few seconds, so it survives pulling the stick or power-cycling. flush.stop ends it
-# (the runner's last copy is its own, below).
-( n=0
-  while kill -0 $$ 2>/dev/null && [ ! -f "$STAGE/flush.stop" ]; do
-    sleep 1; n=$((n + 1))
-    [ $((n % 5)) -eq 0 ] && [ ! -f "$STAGE/flush.stop" ] && { flush_log; sync; }
-  done ) &
-FLUSH_PID=$!
+# (the runner's last copy is its own, below; a standby stops it before the stick is unmounted).
+start_flush() {
+  rm -f "$STAGE/flush.stop"
+  ( n=0
+    while kill -0 $$ 2>/dev/null && [ ! -f "$STAGE/flush.stop" ]; do
+      sleep 1; n=$((n + 1))
+      [ $((n % 5)) -eq 0 ] && [ ! -f "$STAGE/flush.stop" ] && { flush_log; sync; }
+    done ) &
+  FLUSH_PID=$!
+}
+stop_flush() { touch "$STAGE/flush.stop"; wait "$FLUSH_PID" 2>/dev/null; } # one copy at a time: the periodic one ends first (1 s)
+start_flush
 
 # --- The unit and its official app ---------------------------------------------------------------------------------------
 # UNIT_KEY, UNIT_NAME, OFFICIAL_COMM, OFFICIAL_EXE, FAITHFUL_RESTART (bootmenu --unit-info, written by autoexec.sh)
@@ -447,15 +452,59 @@ global_bind() {
 
 # Undoes the global bind mounts, each exactly once: whoever renames the list first does it (the runner and the stick
 # watcher may both try). Unmounting /root/data twice would take the unit's own data partition off. Lazily once the
-# stick is gone, so nothing waits on a device that is not there.
+# stick is gone, so nothing waits on a device that is not there. after_app standby: never lazily (a lazy unmount would
+# leave the stick busy); a mount that stays is put back on the list and the call fails.
 after_app() {
-  claim="$STAGE/mounts.$$"
+  mode=${1:-normal}; claim="$STAGE/mounts.$$"; failed=0
   mv "$STAGE/mounts" "$claim" 2>/dev/null || return 0
   while read -r m; do
-    if [ -f "$STAGE/gone" ]; then umount -l "$m" 2>/dev/null; else umount "$m" 2>/dev/null || umount -l "$m" 2>/dev/null; fi
+    if [ "$mode" = standby ]; then
+      if ! umount "$m"; then echo "$m" >> "$STAGE/mounts"; failed=1; continue; fi
+    elif [ -f "$STAGE/gone" ]; then umount -l "$m" 2>/dev/null
+    else umount "$m" 2>/dev/null || umount -l "$m" 2>/dev/null; fi
     echo "runner: $m restored"
   done < "$claim"
   rm -f "$claim"
+  return "$failed"
+}
+
+mounted_source() { awk -v m="$USB_RUN" '$2 == m { print $1; exit }' /proc/mounts 2>/dev/null; }
+
+# The standby handoff (docs/apps.md): the app saved, wrote its receipt and exited with status 76. Its storage is
+# released, the log copied a last time and the stick synced and unmounted (never lazily); only then is the panel asked
+# for standby. Anything that fails leaves the unit on, with the reason in MSG for the menu. The watcher ignores the
+# stick going while standby-in-progress is there.
+standby() {
+  err=""
+  : > "$STAGE/standby-in-progress" || return 1
+  if [ -z "$DEV" ] || [ ! -b "$DEV" ] || [ -f "$STAGE/gone" ] || [ "$(mounted_source)" != "$DEV" ]; then
+    err="The boot stick is not there"
+  elif ! after_app standby; then
+    err="Could not release the app's storage"
+  elif awk -v d="$DEV" -v m="$USB_RUN" '$1 == d && $2 != m { o=1 } END { exit !o }' /proc/mounts; then
+    err="The boot stick is still mounted elsewhere"
+  else
+    echo "runner: standby: the app saved and exited; releasing $USB_RUN"
+    stop_flush
+    flush_log
+    if sync && umount "$USB_RUN" > "$STAGE/unmount-error" 2>&1 && [ -z "$(mounted_source)" ]; then
+      touch "$STAGE/runner.done"
+      echo standby > "$STAGE/state"
+      echo "runner: standby: the stick is unmounted; asking the panel for standby"
+      "$STAGE/bin/bootmenu" --standby </dev/null
+      echo "runner: the panel's standby returned with the unit still on"
+      rm -f "$STAGE/standby-in-progress" "$STAGE/runner.pid"
+      stop_ssh
+      exit 1
+    fi
+    cat "$STAGE/unmount-error"
+    start_flush
+    err="Could not unmount the boot stick"
+  fi
+  MSG="$err. The power stays on."
+  echo "runner: standby refused: $MSG"
+  rm -f "$STAGE/standby-in-progress"
+  return 1
 }
 
 # After the stick is pulled, the official software is started once, by whichever of the runner and the stick watcher
@@ -581,7 +630,7 @@ launch_app() {
   stop_official
   [ "$BM_AS_OFFICIAL" = 1 ] && announce_stick
   log_holders "before launching $BM_ID"
-  DATA=""
+  DATA=""; RECEIPT_DIR=""; persistent=1
   if [ "$BM_DATA" != none ] && [ -n "$BM_DATA" ]; then
     DATA="$USB_RUN/$BM_DATA"
     # the official application keeps its files straight in /root/data; other apps in /root/data/<id>
@@ -596,6 +645,7 @@ launch_app() {
     if [ -n "$DATA" ] && ! global_bind "$DATA" /root/data; then
       if mount -t tmpfs -o size=16m tmpfs /root/data; then
         echo /root/data >> "$STAGE/mounts"
+        persistent=0
         echo "runner: WARNING bind mount failed; /root/data is a 16 MB RAM tmpfs while $BM_ID runs"
       else
         echo "runner: ERROR could not redirect /root/data off NAND; not starting $BM_ID"; return 1
@@ -605,11 +655,16 @@ launch_app() {
       echo "runner: WARNING could not mount its screen resources; $BM_ID uses the unit's"
     fi
   fi
+  # The standby handoff is offered when the app's data is on the stick (docs/apps.md): a fresh receipt path in RAM.
+  if [ "$persistent" = 1 ]; then
+    case "$DATA" in "$USB_RUN"/*) RECEIPT_DIR=$(mktemp -d "$STAGE/power.XXXXXX") || RECEIPT_DIR="" ;; esac
+  fi
   echo "runner: launching $BM_ID: $APP_EXE${BM_ARGS:+ $BM_ARGS} (cwd $RUN_DIR, /root/data = ${DATA:-unchanged}${APP_GUI:+, /root/gui = $APP_GUI}, $MOUNT_MODE)"
   (
     cd "$RUN_DIR" 2>/dev/null || cd /tmp
     [ -n "$BM_CONF" ] && read_conf "$USB_RUN/$BM_CONF" "$BM_PREFIX" && echo "runner: $BM_CONF -> ${BM_PREFIX}*"
     export BOOTMENU_STICK="$USB_RUN" BOOTMENU_APP_DIR="$BM_DIR" BOOTMENU_APP_ID="$BM_ID" BOOTMENU_UNIT="$UNIT_KEY"
+    export BOOTMENU_STANDBY_READY="${RECEIPT_DIR:+$RECEIPT_DIR/ready}"
     # the official application keeps the home the unit gave it
     [ "$BM_AS_OFFICIAL" = 1 ] || export HOME="${DATA:-$STAGE}"
     # env=KEY=value lines of the entry, ${STICK} and ${APP_DIR} in their values replaced
@@ -717,12 +772,13 @@ CURSOR_PID=$!
 ( setup_network; start_ssh ) &
 
 # Watcher: the stick's block device disappearing ends the session; every 5 s the alias address is put back.
-DEV=$(awk -v m="$USB_RUN" '$2 == m { print $1; exit }' /proc/mounts 2>/dev/null)
+DEV=$(mounted_source)
 echo "runner: watching stick device ${DEV:-unknown}"
 (
   tick=0
   while [ ! -f "$STAGE/runner.done" ]; do
-    if { [ -n "$DEV" ] && [ ! -b "$DEV" ]; } || { [ -n "$DEV" ] && ! grep -q " $USB_RUN " /proc/mounts; }; then
+    if [ -n "$DEV" ] && [ ! -f "$STAGE/standby-in-progress" ] && { [ ! -b "$DEV" ] || ! grep -q " $USB_RUN " /proc/mounts; } &&
+       [ ! -f "$STAGE/standby-in-progress" ] && [ ! -f "$STAGE/runner.done" ]; then
       # The session ends here, whatever the runner is doing: stop the app or menu, undo the mounts, start the official
       # software. The log goes to RAM (shown in bootmenu.log at the next insertion).
       touch "$STAGE/gone"
@@ -805,12 +861,21 @@ while :; do
       ( sleep 5; log_holders "5 s after launching $BM_ID" ) &
       wait "$APP_PID"; rc=$?
       rm -f "$STAGE/child.pid"
+      if [ -n "$RECEIPT_DIR" ]; then
+        saved=0; [ -f "$RECEIPT_DIR/ready" ] && saved=1
+        rm -rf "$RECEIPT_DIR"; RECEIPT_DIR=""
+        if [ "$saved:$rc" = 1:76 ] && [ ! -f "$STAGE/request" ]; then
+          standby
+        elif [ "$rc" = 76 ]; then
+          echo "runner: $BM_ID exited with status 76 but wrote no receipt: no standby"
+        fi
+      fi
       after_app
       t1=$(cut -d. -f1 /proc/uptime)
       echo "runner: $BM_ID exited rc=$rc after $((t1 - t0)) s"
       [ -f "$STAGE/gone" ] && break
       [ -f "$STAGE/request" ] && continue
-      if [ "$rc" -ne 0 ] && [ $((t1 - t0)) -lt 5 ]; then
+      if [ "$rc" -ne 0 ] && [ $((t1 - t0)) -lt 5 ] && [ -z "$MSG" ]; then
         MSG="$BM_NAME stopped right away (exit code $rc, see bootmenu.log)"
       fi
       NEXT=menu   # back to the menu when an app quits
@@ -838,7 +903,7 @@ stop_ssh
   if tr '\0' ' ' < "/proc/$CURSOR_PID/cmdline" 2>/dev/null | grep -q -- '--hide-cursor'; then
     kill -TERM "$CURSOR_PID" 2>/dev/null
   fi ) &
-touch "$STAGE/flush.stop"; wait "$FLUSH_PID" 2>/dev/null # one copy at a time: the periodic one ends first (1 s)
+stop_flush
 echo "runner: session over"
 flush_log
 sync
@@ -944,6 +1009,8 @@ CTL
   ln -sf "$STAGE/ctl.sh" "$STAGE/bin/ctl"
 
   # 4) Detach the runner (new session, so udev tearing down this process cannot take it along): the menu starts now.
+  # Starting in RAM lets the USB hook unmount its ISO as soon as we return.
+  cd "$STAGE" || exit 1
   echo "autoexec.sh: detaching runner"
   if command -v setsid >/dev/null 2>&1; then
     setsid "$STAGE/run.sh" "$LOG" "$USB" </dev/null >>"$STAGE/run.log" 2>&1 &

@@ -168,6 +168,9 @@ int panel_fd(void);                          /* -1 when closed */
 int panel_poll(InputEvent *out, int max);
 void panel_close(void);                      /* SP-16: timer off, close. DJS-1000: the exchange keeps running */
 void panel_request_standby(void);            /* DJS-1000: asks the panel to put the unit in standby (POWER) */
+/* bootmenu --standby: opens the link, asks for standby with the outputs muted and repeats it for 20 s. Only returns
+ * (1) when the power stayed on or the link could not be opened. The launcher runs it after unmounting the stick. */
+int panel_standby_now(void);
 
 /* ---- graphics (gfx.c) ----------------------------------------------------------------------------------------- */
 typedef enum { FONT_TITLE, FONT_NAME, FONT_BODY, FONT_HINT, FONT_CHIP, FONT_ICON, FONT_SPLASH, FONT_HERO } FontId;

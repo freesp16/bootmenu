@@ -10,7 +10,8 @@
  *   - LCD touch: raw big-endian X at 0x2c, Y at 0x2e, contact inside X 45..967 / Y 45..908, (0, 0) = released;
  *     screen = round((940 - rawX) * 720 / 868) + 40, round((rawY - 87) * 405 / 779) + 29;
  *   - open() turns the timer off, sets the link up, turns it on; close() turns it off again (confirmed on hardware).
- *     No TX (lamp) frame is ever sent.
+ *     The menu sends no TX (lamp) frame. Only --standby does (panel_standby_now): byte 0 = 0x02, 102 and 103 = 1
+ *     (the outputs muted, standby), 110 = 4, 119 = 0xaa, checked on a unit.
  *
  * DJS-1000, the layout seen on its panel link:
  *   - 16-bit counters little-endian as read: the rotary selector at 0x14, knob 1 at 0x08; touch X at 0x5e, Y at 0x60;
@@ -241,4 +242,39 @@ void panel_close(void) {
     close(P.fd);
     P.fd = -1;
     bm_log("panel: closed (frames=%ld bad_crc=%ld, %s)", P.frames, P.bad, P.l->take_over ? "left running" : "timer off");
+}
+
+int panel_standby_now(void) {
+    char info[160];
+    if (panel_open(info, sizeof info)) {
+        bm_log("%s", info);
+        return 1;
+    }
+    bm_log("%s", info);
+    /* SP-16: its own standby frame, one part. DJS-1000: the menu's frame with the standby bit (send_frame). */
+    uint8_t sp16[FRAME] = {[0] = 0x02, [102] = 1, [103] = 1, [110] = 4, [119] = 0xaa};
+    uint16_t c = crc_x25(sp16, 124);
+    sp16[124] = (uint8_t)c, sp16[125] = (uint8_t)(c >> 8);
+    struct transfer t;
+    memset(&t, 0, sizeof t);
+    t.part_num = 1;
+    t.bytes = FRAME;
+    t.tx_buf = (uintptr_t)sp16;
+    P.standby = 1;
+    bm_log("panel: standby requested (%s)", unit()->name);
+    /* The panel cuts the power within a few frames; the request is repeated until then. */
+    double deadline = bm_now() + 20.0;
+    do {
+        if (P.l->lamps_off) {
+            send_frame();
+        } else if (step(P.fd, "standby TX", REQ_MESSAGE, &t, info, sizeof info)) {
+            bm_log("%s", info);
+            panel_close();
+            return 1;
+        }
+        usleep(250000);
+    } while (bm_now() < deadline);
+    bm_log("panel: standby did not cut the power within 20 s");
+    panel_close();
+    return 1;
 }
